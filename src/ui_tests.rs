@@ -115,7 +115,13 @@ fn worker_reports_io_errors_and_preserves_invalid_source() {
     })
     .unwrap();
     match receive.recv_timeout(Duration::from_secs(5)).unwrap().output {
-        Output::Opened(_, Kind::Json, Err(_), Some(content)) => assert_eq!(&*content, "{\"a\":"),
+        Output::Opened(Ok(set)) => {
+            assert_eq!(set.documents.len(), 1);
+            let document = &set.documents[0];
+            assert_eq!(document.kind, Kind::Json);
+            assert!(document.parsed.is_err());
+            assert_eq!(document.text.as_deref(), Some("{\"a\":"));
+        }
         _ => panic!("Invalid source must remain available for editing"),
     }
     send.send(Job {
@@ -127,7 +133,7 @@ fn worker_reports_io_errors_and_preserves_invalid_source() {
     .unwrap();
     assert!(matches!(
         receive.recv_timeout(Duration::from_secs(5)).unwrap().output,
-        Output::Opened(_, _, Err(_), None)
+        Output::Opened(Err(_))
     ));
     send.send(Job {
         tab: 1,
@@ -189,8 +195,13 @@ fn worker_opens_extreme_lines_without_changing_the_source() {
     })
     .unwrap();
     match receive.recv_timeout(Duration::from_secs(5)).unwrap().output {
-        Output::Opened(_, Kind::Json, Ok(document), Some(content)) => {
-            assert_eq!(&*content, text);
+        Output::Opened(Ok(set)) => {
+            assert_eq!(set.documents.len(), 1);
+            let document = &set.documents[0];
+            assert_eq!(document.kind, Kind::Json);
+            let content = document.text.as_deref().expect("source text");
+            assert_eq!(content, text);
+            let document = document.parsed.as_ref().expect("document parses");
             assert_eq!(
                 document
                     .nodes
@@ -366,6 +377,121 @@ fn decode_without_selection_structures_xml_document() {
 }
 
 #[test]
+fn save_all_and_quit_saves_every_modified_tab_before_closing() {
+    let ctx = egui::Context::default();
+    let mut app = App::new(None);
+    let paths: Vec<PathBuf> = (0..2)
+        .map(|index| unique_path(&format!("xmljson-quit-{index}")).with_extension("json"))
+        .collect();
+    for (index, path) in paths.iter().enumerate() {
+        if index > 0 {
+            app.new_tab();
+        }
+        let tab = &mut app.tabs[index];
+        tab.path = Some(path.clone());
+        tab.editor.set_text(&format!("{{\"tab\":{index}}}"));
+        tab.dirty = true;
+    }
+    app.save_all_and_quit(None);
+    assert!(app.quit_after_save);
+    app.quit_when_saved(&ctx);
+    assert!(!app.closing, "waits for the saves to finish");
+    wait(&mut app, |app| app.tabs.iter().all(|tab| !tab.saving));
+    app.quit_when_saved(&ctx);
+    assert!(app.closing);
+    for (index, path) in paths.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("{{\"tab\":{index}}}")
+        );
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn update_checks_offer_newer_versions_and_respect_skipped_ones() {
+    let mut app = App::new(None);
+    let check = |app: &mut App, version: &str, manual: bool| {
+        let (send, receive) = mpsc::channel();
+        app.update_replies = Some(receive);
+        send.send(UpdateCheck {
+            result: Ok(Release {
+                version: version.into(),
+            }),
+            manual,
+        })
+        .unwrap();
+        app.poll_update_check();
+        assert!(app.update_replies.is_none());
+    };
+    check(&mut app, "999.0.0", false);
+    assert_eq!(app.update_available.as_ref().unwrap().version, "999.0.0");
+
+    app.update_available = None;
+    app.skipped_version = "999.0.0".into();
+    check(&mut app, "999.0.0", false);
+    assert!(
+        app.update_available.is_none(),
+        "skipped versions stay quiet"
+    );
+    check(&mut app, "999.0.0", true);
+    assert!(
+        app.update_available.is_some(),
+        "a manual check shows it again"
+    );
+    assert_eq!(app.tabs[0].status, "Version 999.0.0 is available");
+
+    check(&mut app, CURRENT_VERSION, true);
+    assert!(app.update_available.is_none());
+    assert!(
+        app.tabs[0]
+            .status
+            .starts_with("You have the latest version")
+    );
+
+    let (send, receive) = mpsc::channel();
+    app.update_replies = Some(receive);
+    send.send(UpdateCheck {
+        result: Err("offline".into()),
+        manual: false,
+    })
+    .unwrap();
+    let status = app.tabs[0].status.clone();
+    app.poll_update_check();
+    assert_eq!(app.tabs[0].status, status, "automatic failures are silent");
+}
+
+#[test]
+fn parse_errors_are_kept_for_the_tree_hint_until_the_text_parses() {
+    let mut app = App::new(None);
+    app.tabs[0].editor.set_text("log line {\"a\":");
+    app.parse(0, Some(Kind::Json));
+    wait(&mut app, |app| app.tabs[0].parse_count == 1);
+    assert!(app.tabs[0].parse_error.is_some());
+    load(&mut app, 0, r#"{"a":1}"#, Kind::Json);
+    assert!(app.tabs[0].parse_error.is_none());
+}
+
+#[test]
+fn decode_on_open_structures_the_file_without_marking_it_dirty() {
+    let path = unique_path("xmljson-decode-on-open").with_extension("json");
+    let original = r#"{"auditData":{"data":"{\"request\":{\"id\":1}}"}}"#;
+    fs::write(&path, original).unwrap();
+    let mut app = App::new(None);
+    app.decode_on_open = true;
+    app.open(path.clone());
+    wait(&mut app, |app| {
+        app.tabs[0].editor.text().contains("\"id\": 1")
+    });
+    app.process_changes(Instant::now());
+    assert!(!app.tabs[0].dirty, "the file on disk is unchanged");
+    assert!(app.tabs[0].status.starts_with("Decoded on open"));
+    assert!(app.tabs[0].editor.undo());
+    assert_eq!(app.tabs[0].editor.text(), original);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn files_forwarded_from_another_instance_open_as_tabs() {
     let directory = unique_path("xmljson-single-instance");
     fs::create_dir(&directory).unwrap();
@@ -412,6 +538,22 @@ fn dirty_tabs_ask_before_closing_and_clean_tabs_close_directly() {
 }
 
 #[test]
+fn replace_respects_case_option_and_marks_the_tab_dirty() {
+    let mut app = App::new(None);
+    load(&mut app, 0, r#"{"Name":"a","name":"b"}"#, Kind::Json);
+    app.search_query = "NAME".into();
+    app.replace_text = "id".into();
+    app.replace(true);
+    assert_eq!(app.tabs[0].status, "No matches found");
+    app.search_case_sensitive = false;
+    app.replace(true);
+    assert_eq!(app.tabs[0].editor.text(), r#"{"id":"a","id":"b"}"#);
+    assert_eq!(app.tabs[0].status, "Replaced 2 occurrence(s)");
+    app.process_changes(Instant::now());
+    assert!(app.tabs[0].dirty);
+}
+
+#[test]
 fn renders_frames_headless() {
     let ctx = egui::Context::default();
     let mut app = App::new(Some(ctx.clone()));
@@ -440,4 +582,202 @@ fn renders_frames_headless() {
     frame(&mut app);
     assert_eq!(app.title, "XML/JSON Viewer — Untitled");
     assert!(app.tabs[0].editor.match_count() > 1100);
+
+    let search_rect = || ctx.read_response(Id::unique(SEARCH_ID)).unwrap().rect;
+    let before = search_rect();
+    app.replace_visible = true;
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    let replace = ctx.read_response(Id::unique(REPLACE_ID)).unwrap().rect;
+    let after = search_rect();
+    frame(&mut app);
+    assert_eq!(search_rect(), after, "the panel size is stable");
+    assert!(
+        after.top() < before.top() - replace.height() / 2.0,
+        "the search panel grows to fit the replace row"
+    );
+    assert!(replace.top() >= after.bottom());
+}
+
+#[test]
+fn startup_plan_orders_dx12_glow_and_software_fallbacks() {
+    assert_eq!(
+        startup_plan(RendererChoice::Auto, None, None, true),
+        vec![
+            StartupAttempt::WgpuDx12,
+            StartupAttempt::Glow,
+            StartupAttempt::WgpuSoftware,
+        ]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::Auto, Some("wgpu-dx12"), None, true),
+        vec![
+            StartupAttempt::Glow,
+            StartupAttempt::WgpuSoftware,
+            StartupAttempt::WgpuDx12,
+        ]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::Auto, Some("glow"), None, true),
+        vec![
+            StartupAttempt::WgpuSoftware,
+            StartupAttempt::WgpuDx12,
+            StartupAttempt::Glow,
+        ]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::Auto, None, None, false),
+        vec![StartupAttempt::WgpuDefault, StartupAttempt::Glow]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::Glow, None, None, true),
+        vec![StartupAttempt::Glow]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::WgpuSoftware, None, None, true),
+        vec![StartupAttempt::WgpuSoftware]
+    );
+}
+
+#[test]
+fn startup_plan_keeps_last_working_backend_after_a_crash_fallback() {
+    assert_eq!(
+        startup_plan(RendererChoice::Auto, None, Some("glow"), true),
+        vec![
+            StartupAttempt::Glow,
+            StartupAttempt::WgpuDx12,
+            StartupAttempt::WgpuSoftware,
+        ]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::Auto, None, Some("wgpu-software"), true),
+        vec![
+            StartupAttempt::WgpuSoftware,
+            StartupAttempt::WgpuDx12,
+            StartupAttempt::Glow,
+        ]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::Auto, Some("glow"), Some("glow"), true),
+        vec![
+            StartupAttempt::WgpuSoftware,
+            StartupAttempt::WgpuDx12,
+            StartupAttempt::Glow,
+        ]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::Auto, None, Some("unknown"), true),
+        vec![
+            StartupAttempt::WgpuDx12,
+            StartupAttempt::Glow,
+            StartupAttempt::WgpuSoftware,
+        ]
+    );
+    assert_eq!(
+        startup_plan(RendererChoice::WgpuDx12, None, Some("glow"), true),
+        vec![StartupAttempt::WgpuDx12]
+    );
+}
+
+fn write_zip(path: &Path, files: &[(&str, &[u8])]) {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let file = fs::File::create(path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    for (name, bytes) in files {
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn opening_a_zip_creates_a_tab_per_text_file() {
+    let directory = unique_path("xmljson-zip");
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("sample.zip");
+    write_zip(
+        &path,
+        &[
+            ("nested/a.xml", b"<root/>"),
+            ("b.json", br#"{"n":1}"#),
+            ("bad.bin", &[0, 255, 254]),
+        ],
+    );
+
+    let mut app = App::new(None);
+    app.open(path.clone());
+    wait(&mut app, |app| matches!(app.dialog, Some(Dialog::Zip(_))));
+    match &app.dialog {
+        Some(Dialog::Zip(prompt)) => {
+            assert_eq!(prompt.names, ["nested/a.xml", "b.json"]);
+            assert!(prompt.skipped > 0);
+        }
+        _ => panic!("zip should ask before opening"),
+    }
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].editor.len_chars(), 0);
+    app.dialog = None;
+    assert_eq!(app.tabs.len(), 1);
+
+    app.open(path);
+    wait(&mut app, |app| matches!(app.dialog, Some(Dialog::Zip(_))));
+    if let Some(Dialog::Zip(prompt)) = &mut app.dialog {
+        prompt.selected[1] = true;
+    }
+    app.open_confirmed_zip(false);
+    wait(&mut app, |app| {
+        app.tabs.len() == 1 && app.tabs[0].editor.editable && app.tabs[0].tree_current()
+    });
+    assert_eq!(app.tabs[0].title(), "b.json");
+    assert!(app.tabs[0].path.is_none());
+
+    let mut app = App::new(None);
+    app.open(directory.join("sample.zip"));
+    wait(&mut app, |app| matches!(app.dialog, Some(Dialog::Zip(_))));
+    app.open_confirmed_zip(true);
+    wait(&mut app, |app| {
+        app.tabs.len() == 2
+            && app
+                .tabs
+                .iter()
+                .all(|tab| tab.editor.editable && tab.tree_current())
+    });
+    let titles: Vec<_> = app.tabs.iter().map(|tab| tab.title()).collect();
+    assert!(titles.iter().any(|title| title == "nested/a.xml"));
+    assert!(titles.iter().any(|title| title == "b.json"));
+    assert!(app.tabs.iter().all(|tab| tab.path.is_none() && !tab.dirty));
+    assert!(app.tabs.iter().any(|tab| tab.status.contains("Skipped")));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn decode_on_open_applies_to_files_inside_a_zip() {
+    let directory = unique_path("xmljson-zip-decode");
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("sample.zip");
+    let original = r#"{"auditData":{"data":"{\"request\":{\"id\":1}}"}}"#;
+    write_zip(&path, &[("wrapped.json", original.as_bytes())]);
+
+    let mut app = App::new(None);
+    app.decode_on_open = true;
+    app.open(path);
+    wait(&mut app, |app| matches!(app.dialog, Some(Dialog::Zip(_))));
+    app.open_confirmed_zip(true);
+    wait(&mut app, |app| {
+        app.tabs[0].editor.text().contains("\"id\": 1")
+    });
+    assert!(
+        !app.tabs[0].dirty,
+        "the zip on disk is unchanged, as with regular files"
+    );
+    assert!(app.tabs[0].path.is_none());
+    assert_eq!(app.tabs[0].title(), "wrapped.json");
+    assert!(app.tabs[0].editor.undo());
+    assert_eq!(app.tabs[0].editor.text(), original);
+    fs::remove_dir_all(directory).unwrap();
 }

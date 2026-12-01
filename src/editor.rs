@@ -1,10 +1,13 @@
 use crate::{
     document::Kind,
-    syntax::{self, State, Style},
+    syntax::{self, State},
+    theme::{self, Palette},
 };
 use eframe::egui::{
-    self, Align, Align2, Color32, Context, CursorIcon, Event, EventFilter, FontId, Galley, Id,
-    ImeEvent, Key, Modifiers, Rect, ScrollArea, Sense, Ui, pos2,
+    self, Align, Align2, Button, Color32, Context, CursorIcon, Event, EventFilter, FontId, Galley,
+    Id, ImeEvent, Key, KeyboardShortcut, Modifiers, Rect, ScrollArea, Sense, Ui, ViewportCommand,
+    epaint::TextOptions,
+    pos2,
     text::{CCursor, LayoutJob, TextFormat},
     vec2,
 };
@@ -17,26 +20,6 @@ const WINDOW: usize = 1024;
 const WINDOW_SPAN: usize = 4096;
 const MAX_UNDO: usize = 1000;
 const FONT_SIZE: f32 = 14.0;
-
-pub const BACKGROUND: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x1e);
-const TEXT: Color32 = Color32::from_rgb(0xd4, 0xd4, 0xd4);
-const LINE_NUMBER: Color32 = Color32::from_rgb(0x85, 0x85, 0x85);
-const CURRENT_LINE_NUMBER: Color32 = Color32::from_rgb(0xc6, 0xc6, 0xc6);
-const CURRENT_LINE: Color32 = Color32::from_rgb(0x28, 0x2a, 0x2e);
-const SELECTION: Color32 = Color32::from_rgb(0x26, 0x4f, 0x78);
-const MATCH: Color32 = Color32::from_rgb(0x61, 0x3a, 0x14);
-const CARET: Color32 = Color32::from_rgb(0xae, 0xaf, 0xad);
-
-pub fn color(style: Style) -> Color32 {
-    match style {
-        Style::Key | Style::Attribute => Color32::from_rgb(0x9c, 0xdc, 0xfe),
-        Style::String => Color32::from_rgb(0xce, 0x91, 0x78),
-        Style::Number => Color32::from_rgb(0xb5, 0xce, 0xa8),
-        Style::Literal | Style::Tag => Color32::from_rgb(0x56, 0x9c, 0xd6),
-        Style::Comment => Color32::from_rgb(0x6a, 0x99, 0x55),
-        Style::Punctuation => Color32::from_rgb(0x80, 0x80, 0x80),
-    }
-}
 
 struct Edit {
     start: usize,
@@ -54,6 +37,33 @@ struct Group {
 struct Scroll {
     position: usize,
     center: bool,
+}
+
+/// Cached galleys point into egui's font atlas, which egui rebuilds on new text options
+/// (dark and light themes differ), a new scale, or when it fills up.
+#[derive(Clone, Copy, PartialEq)]
+struct AtlasState {
+    options: TextOptions,
+    fill: f32,
+    scale: f32,
+}
+
+impl AtlasState {
+    /// The fill ratio only shrinks when the atlas is cleared.
+    fn rebuilt(&self, now: &Self) -> bool {
+        self.options != now.options || self.scale != now.scale || now.fill < self.fill
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
 }
 
 #[derive(Clone)]
@@ -83,9 +93,12 @@ pub struct Editor {
     scroll: Option<Scroll>,
     layouts: HashMap<(usize, usize), LineLayout>,
     query: String,
+    case_sensitive: bool,
     matches: Vec<Range<usize>>,
     matches_version: u64,
     page_rows: usize,
+    palette: &'static Palette,
+    atlas: Option<AtlasState>,
 }
 
 impl Default for Editor {
@@ -106,9 +119,12 @@ impl Default for Editor {
             scroll: None,
             layouts: HashMap::new(),
             query: String::new(),
+            case_sensitive: true,
             matches: vec![],
             matches_version: u64::MAX,
             page_rows: 20,
+            palette: &theme::DARK,
+            atlas: None,
         }
     }
 }
@@ -125,6 +141,15 @@ fn class(ch: char) -> u8 {
 
 fn digits(value: usize) -> usize {
     value.max(1).ilog10() as usize + 1
+}
+
+/// Lowercases one char to one char so char offsets in folded text stay valid.
+fn fold(ch: char) -> char {
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(folded), None) => folded,
+        _ => ch,
+    }
 }
 
 impl Editor {
@@ -162,9 +187,12 @@ impl Editor {
         (line, self.cursor - self.rope.line_to_char(line))
     }
 
-    #[cfg(test)]
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 
     pub fn set_kind(&mut self, kind: Kind) {
@@ -266,11 +294,59 @@ impl Editor {
         true
     }
 
-    pub fn set_search(&mut self, query: &str) {
-        if self.query != query {
+    pub fn set_search(&mut self, query: &str, case_sensitive: bool) {
+        if self.query != query || self.case_sensitive != case_sensitive {
             self.query = query.into();
+            self.case_sensitive = case_sensitive;
             self.matches_version = u64::MAX;
         }
+    }
+
+    /// Replaces the selection if it is a match, then selects the next match.
+    pub fn replace_match(&mut self, replacement: &str) -> bool {
+        self.ensure_matches();
+        let selection = self.selection();
+        let selected = self
+            .matches
+            .binary_search_by_key(&selection.start, |m| m.start)
+            .is_ok_and(|index| self.matches[index].end == selection.end);
+        if selected {
+            self.replace(selection, replacement);
+        }
+        self.find(false);
+        selected
+    }
+
+    /// Replaces every match as one undoable action and returns how many there were.
+    pub fn replace_all(&mut self, replacement: &str) -> usize {
+        self.ensure_matches();
+        let Some(first) = self.matches.first().cloned() else {
+            return 0;
+        };
+        let before = (self.anchor, self.cursor);
+        let matches = std::mem::take(&mut self.matches);
+        // Back to front, so the stored start offsets stay valid for undo and redo.
+        let edits = matches
+            .iter()
+            .rev()
+            .map(|found| Edit {
+                start: found.start,
+                removed: self.apply(found.start, found.end, replacement),
+                inserted: replacement.into(),
+            })
+            .collect();
+        self.cursor = first.start;
+        self.anchor = first.start;
+        self.column = None;
+        self.sealed = true;
+        self.push(Group {
+            edits,
+            before,
+            after: (self.anchor, self.cursor),
+            typing: false,
+        });
+        self.reveal();
+        matches.len()
     }
 
     pub fn match_count(&mut self) -> usize {
@@ -308,10 +384,15 @@ impl Editor {
         if self.query.is_empty() {
             return;
         }
-        let text = self.rope.to_string();
-        let length = self.query.chars().count();
+        let mut text = self.rope.to_string();
+        let mut query = self.query.clone();
+        if !self.case_sensitive {
+            text = text.chars().map(fold).collect();
+            query = query.chars().map(fold).collect();
+        }
+        let length = query.chars().count();
         let (mut byte, mut chars) = (0, 0);
-        for (at, _) in text.match_indices(self.query.as_str()) {
+        for (at, _) in text.match_indices(query.as_str()) {
             chars += text[byte..at].chars().count();
             byte = at;
             self.matches.push(chars..chars + length);
@@ -665,6 +746,7 @@ impl Editor {
             Some(Kind::Json) => syntax::json(&chars),
             None => vec![],
         };
+        let palette = self.palette;
         let mut job = LayoutJob::default();
         let mut append = |from: usize, to: usize, color: Color32| {
             if from < to {
@@ -682,11 +764,11 @@ impl Editor {
             }
             let from = span.range.start.max(at);
             let to = span.range.end.min(end);
-            append(at, from, TEXT);
-            append(from, to, color(span.style));
+            append(at, from, palette.text);
+            append(from, to, palette.syntax(span.style));
             at = to;
         }
-        append(at, end, TEXT);
+        append(at, end, palette.text);
         let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
         let layout = LineLayout {
             start,
@@ -733,8 +815,15 @@ impl Editor {
         column.min(layout.len)
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: Id, request_focus: bool) {
+    pub fn ui(&mut self, ui: &mut Ui, id: Id, request_focus: bool, palette: &'static Palette) {
         let ctx = ui.ctx().clone();
+        let atlas = Self::atlas_state(&ctx);
+        if !std::ptr::eq(self.palette, palette)
+            || self.atlas.is_some_and(|seen| seen.rebuilt(&atlas))
+        {
+            self.palette = palette;
+            self.layouts.clear();
+        }
         let font = FontId::monospace(FONT_SIZE);
         let (row_height, char_width) =
             ctx.fonts_mut(|fonts| (fonts.row_height(&font), fonts.glyph_width(&font, 'M')));
@@ -765,7 +854,7 @@ impl Editor {
             lines as f32 * row_height,
         );
         ui.painter()
-            .rect_filled(ui.available_rect_before_wrap(), 0.0, BACKGROUND);
+            .rect_filled(ui.available_rect_before_wrap(), 0.0, palette.background);
         ScrollArea::both()
             .id_salt(id)
             .auto_shrink(false)
@@ -790,8 +879,15 @@ impl Editor {
                 let pointer = ctx.input(|input| input.pointer.interact_pos());
                 if let Some(pos) = pointer {
                     let pressed = ctx.input(|input| input.pointer.primary_pressed());
+                    let secondary =
+                        response.hovered() && ctx.input(|input| input.pointer.secondary_pressed());
                     let (double, triple) = (response.double_clicked(), response.triple_clicked());
-                    if (pressed && response.hovered()) || response.dragged() || double || triple {
+                    if (pressed && response.hovered())
+                        || secondary
+                        || response.dragged()
+                        || double
+                        || triple
+                    {
                         let line = (((pos.y - origin.y) / row_height).floor().max(0.0) as usize)
                             .min(lines - 1);
                         let layout = self.line_layout(&ctx, line, column, &font);
@@ -810,6 +906,14 @@ impl Editor {
                             self.cursor = hit;
                             if !shift {
                                 self.anchor = hit;
+                            }
+                        } else if secondary {
+                            ctx.memory_mut(|memory| memory.request_focus(id));
+                            // Like native editors, right-clicking inside the selection keeps it.
+                            let selection = self.selection();
+                            if !(selection.start..=selection.end).contains(&hit) {
+                                self.anchor = hit;
+                                self.cursor = hit;
                             }
                         } else {
                             self.cursor = hit;
@@ -860,7 +964,7 @@ impl Editor {
                                 pos2(clip.max.x, y + row_height),
                             ),
                             0.0,
-                            CURRENT_LINE,
+                            palette.current_line,
                         );
                     }
                     let first_match = self.matches.partition_point(|m| m.end <= start);
@@ -875,7 +979,7 @@ impl Editor {
                             found.end.min(end) - start,
                             false,
                         );
-                        painter.rect_filled(rect, 2.0, MATCH);
+                        painter.rect_filled(rect, 2.0, palette.search_match);
                     }
                     if !selection.is_empty() && selection.start <= end && selection.end > start {
                         let rect = span_rect(
@@ -885,12 +989,12 @@ impl Editor {
                             selection.end.min(end) - start,
                             selection.end > end,
                         );
-                        painter.rect_filled(rect, 0.0, SELECTION);
+                        painter.rect_filled(rect, 0.0, palette.selection);
                     }
                     painter.galley(
                         pos2(text_left + layout.window as f32 * char_width, y),
                         layout.galley,
-                        TEXT,
+                        palette.text,
                     );
                 }
 
@@ -902,7 +1006,7 @@ impl Editor {
                     pos2(caret_x + 2.0, caret_y + row_height),
                 );
                 if focused {
-                    painter.rect_filled(caret, 0.0, CARET);
+                    painter.rect_filled(caret, 0.0, palette.caret);
                     let to_global = ctx
                         .layer_transform_to_global(ui.layer_id())
                         .unwrap_or_default();
@@ -918,7 +1022,8 @@ impl Editor {
 
                 let gutter_rect =
                     Rect::from_min_max(clip.min, pos2(clip.min.x + gutter, clip.max.y));
-                ui.painter().rect_filled(gutter_rect, 0.0, BACKGROUND);
+                ui.painter()
+                    .rect_filled(gutter_rect, 0.0, palette.background);
                 for line in first..last {
                     let y = origin.y + line as f32 * row_height + row_height * 0.5;
                     ui.painter().text(
@@ -927,13 +1032,116 @@ impl Editor {
                         line + 1,
                         font.clone(),
                         if line == cursor_line {
-                            CURRENT_LINE_NUMBER
+                            palette.current_line_number
                         } else {
-                            LINE_NUMBER
+                            palette.line_number
                         },
                     );
                 }
+
+                self.context_menu(&response, id);
             });
+        self.atlas = Some(Self::atlas_state(&ctx));
+    }
+
+    fn atlas_state(ctx: &Context) -> AtlasState {
+        let (options, fill) =
+            ctx.fonts_mut(|fonts| (*fonts.options(), fonts.font_atlas_fill_ratio()));
+        AtlasState {
+            options,
+            fill,
+            scale: ctx.pixels_per_point(),
+        }
+    }
+
+    fn context_menu(&mut self, response: &egui::Response, id: Id) {
+        let ctx = response.ctx.clone();
+        let selection = self.selection();
+        let selected = !selection.is_empty();
+        let editable = self.editable;
+        let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
+        let mut chosen = None;
+        response.context_menu(|ui| {
+            let mut item = |ui: &mut Ui,
+                            label: &str,
+                            modifiers: Modifiers,
+                            key: Key,
+                            enabled: bool,
+                            action: MenuAction| {
+                let shortcut = ctx.format_shortcut(&KeyboardShortcut::new(modifiers, key));
+                let button = Button::new(label).shortcut_text(shortcut);
+                if ui.add_enabled(enabled, button).clicked() {
+                    chosen = Some(action);
+                    ui.close();
+                }
+            };
+            let command = Modifiers::COMMAND;
+            item(
+                ui,
+                "Undo",
+                command,
+                Key::Z,
+                editable && can_undo,
+                MenuAction::Undo,
+            );
+            item(
+                ui,
+                "Redo",
+                command,
+                Key::Y,
+                editable && can_redo,
+                MenuAction::Redo,
+            );
+            ui.separator();
+            item(
+                ui,
+                "Cut",
+                command,
+                Key::X,
+                editable && selected,
+                MenuAction::Cut,
+            );
+            item(ui, "Copy", command, Key::C, selected, MenuAction::Copy);
+            item(ui, "Paste", command, Key::V, editable, MenuAction::Paste);
+            item(
+                ui,
+                "Delete",
+                Modifiers::NONE,
+                Key::Delete,
+                editable && selected,
+                MenuAction::Delete,
+            );
+            ui.separator();
+            item(
+                ui,
+                "Select all",
+                command,
+                Key::A,
+                self.len_chars() > 0,
+                MenuAction::SelectAll,
+            );
+        });
+        let Some(action) = chosen else {
+            return;
+        };
+        // Clicking the menu surrendered focus; the editor needs it back to receive the paste.
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        match action {
+            MenuAction::Undo => {
+                self.undo();
+            }
+            MenuAction::Redo => {
+                self.redo();
+            }
+            MenuAction::Cut => {
+                ctx.copy_text(self.selected_text());
+                self.delete(selection);
+            }
+            MenuAction::Copy => ctx.copy_text(self.selected_text()),
+            MenuAction::Paste => ctx.send_viewport_cmd(ViewportCommand::RequestPaste),
+            MenuAction::Delete => self.delete(selection),
+            MenuAction::SelectAll => self.select_all(),
+        }
     }
 }
 
@@ -985,7 +1193,7 @@ mod tests {
     #[test]
     fn search_counts_unicode_matches_and_wraps() {
         let mut editor = editor("é x é x");
-        editor.set_search("x");
+        editor.set_search("x", true);
         assert_eq!(editor.match_count(), 2);
         assert!(editor.find(false));
         assert_eq!(editor.selection(), 2..3);
@@ -1000,6 +1208,39 @@ mod tests {
     }
 
     #[test]
+    fn case_insensitive_search_keeps_char_offsets() {
+        let mut editor = editor("Éa éA éa");
+        editor.set_search("éa", true);
+        assert_eq!(editor.match_count(), 1);
+        editor.set_search("ÉA", false);
+        assert_eq!(editor.match_count(), 3);
+        assert!(editor.find(false));
+        assert!(editor.find(false));
+        assert_eq!(editor.selection(), 3..5);
+        assert_eq!(editor.selected_text(), "éA");
+    }
+
+    #[test]
+    fn replace_selects_first_then_replaces_and_replace_all_is_one_undo() {
+        let mut editor = editor("a-b-a-b");
+        editor.set_search("a", true);
+        assert!(!editor.replace_match("xyz"), "first press only selects");
+        assert_eq!(editor.selection(), 0..1);
+        assert!(editor.replace_match("xyz"));
+        assert_eq!(editor.text(), "xyz-b-a-b");
+        assert_eq!(editor.selected_text(), "a");
+
+        editor.set_search("B", false);
+        assert_eq!(editor.replace_all("éé"), 2);
+        assert_eq!(editor.text(), "xyz-éé-a-éé");
+        assert_eq!(editor.match_count(), 0);
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "xyz-b-a-b");
+        assert!(editor.redo());
+        assert_eq!(editor.text(), "xyz-éé-a-éé");
+    }
+
+    #[test]
     fn xml_states_are_invalidated_from_the_edited_line() {
         let mut editor = editor("<!--\na\n-->\n<b/>");
         editor.set_kind(Kind::Xml);
@@ -1008,5 +1249,72 @@ mod tests {
         editor.replace(0..4, "<a>");
         assert_eq!(editor.state_at(1), State::Text);
         assert_eq!(editor.state_at(3), State::Text);
+    }
+
+    #[test]
+    fn cached_lines_are_laid_out_again_when_the_font_atlas_is_rebuilt() {
+        let ctx = Context::default();
+        let mut editor = editor("{\"a\": 1}");
+        let id = Id::unique("editor");
+        let frame = |editor: &mut Editor| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| editor.ui(ui, id, false, &theme::DARK))
+                .textures_delta
+                .clear();
+        };
+        let galley = |editor: &Editor| editor.layouts[&(0, 0)].galley.clone();
+        frame(&mut editor);
+        frame(&mut editor);
+        let before = galley(&editor);
+        frame(&mut editor);
+        assert!(
+            Arc::ptr_eq(&before, &galley(&editor)),
+            "unchanged atlas keeps the cache"
+        );
+        // Light visuals use other text options, so egui starts a new font atlas.
+        ctx.set_visuals(egui::Visuals::light());
+        frame(&mut editor);
+        frame(&mut editor);
+        assert!(!Arc::ptr_eq(&before, &galley(&editor)));
+    }
+
+    #[test]
+    fn right_click_keeps_selection_inside_it_and_moves_caret_outside() {
+        let ctx = Context::default();
+        let mut editor = editor("hello world\nsecond line");
+        let id = Id::unique("editor");
+        let frame = |editor: &mut Editor, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| editor.ui(ui, id, false, &theme::DARK))
+                .textures_delta
+                .clear();
+        };
+        let right_click = |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        frame(&mut editor, vec![]);
+        editor.select_range(0, 11);
+        frame(&mut editor, vec![]);
+        // Well inside the first line, which is fully selected.
+        frame(&mut editor, right_click(pos2(100.0, 5.0)));
+        assert_eq!(editor.selection(), 0..11);
+        // Second line, far right: the caret moves to its end.
+        frame(&mut editor, right_click(pos2(700.0, 25.0)));
+        assert_eq!(editor.selection(), 23..23);
     }
 }

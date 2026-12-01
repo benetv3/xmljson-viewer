@@ -1,10 +1,11 @@
 use crate::{
     document::{Document, Kind, LabelStyle},
+    theme::Palette,
     tree_style,
 };
 use eframe::egui::{
-    Color32, EventFilter, FontId, Id, Key, Modifiers, ScrollArea, Sense, Shape, Stroke, Ui, pos2,
-    vec2,
+    Color32, EventFilter, FontId, Id, Key, Modifiers, Rect, ScrollArea, Sense, Shape, Stroke, Ui,
+    pos2, vec2,
 };
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
@@ -100,6 +101,49 @@ impl Tree {
             self.expanded.remove(&key);
         }
         self.rebuild();
+    }
+
+    /// Expands every branch, including all blocks of large branches.
+    pub fn expand_all(&mut self) {
+        let Some(document) = self.document.clone() else {
+            return;
+        };
+        let parents = std::iter::once(None).chain((0..document.nodes.len()).map(Some));
+        for parent in parents {
+            let count = ids(&document, parent).len();
+            if let Some(id) = parent
+                && count > 0
+            {
+                self.expanded.insert(RowKey::Node(id));
+            }
+            if count > GROUP {
+                for index in 0..count.div_ceil(GROUP) {
+                    self.expanded.insert(RowKey::Group { parent, index });
+                }
+            }
+        }
+        self.after_bulk_toggle();
+    }
+
+    /// Collapses everything except the roots, so their direct children stay visible.
+    pub fn collapse_all(&mut self) {
+        let Some(document) = self.document.clone() else {
+            return;
+        };
+        self.expanded.clear();
+        self.expanded
+            .extend(document.roots.iter().map(|&root| RowKey::Node(root)));
+        self.after_bulk_toggle();
+    }
+
+    fn after_bulk_toggle(&mut self) {
+        self.rebuild();
+        // Keep the selection in view, or go to the top if it is now hidden.
+        self.scroll_to = Some(
+            self.selected
+                .and_then(|key| self.rows.iter().position(|row| row.key == key))
+                .unwrap_or(0),
+        );
     }
 
     fn rebuild(&mut self) {
@@ -238,9 +282,9 @@ impl Tree {
         None
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: Id) -> Option<TreeAction> {
+    pub fn ui(&mut self, ui: &mut Ui, id: Id, palette: &Palette) -> Option<TreeAction> {
         ui.painter()
-            .rect_filled(ui.available_rect_before_wrap(), 0.0, tree_style::BACKGROUND);
+            .rect_filled(ui.available_rect_before_wrap(), 0.0, palette.background);
         // Rows have their own ids; this keeps keyboard focus on the tree itself.
         ui.interact(
             ui.available_rect_before_wrap(),
@@ -259,7 +303,7 @@ impl Tree {
         }
         let enabled = ui.is_enabled();
         let mut toggled = None;
-        area.show_rows(ui, row_height, self.rows.len(), |ui, range| {
+        let output = area.show_rows(ui, row_height, self.rows.len(), |ui, range| {
             for index in range {
                 let row = Row {
                     key: self.rows[index].key,
@@ -280,9 +324,9 @@ impl Tree {
                     }
                 };
                 if self.selected == Some(row.key) {
-                    painter.rect_filled(rect, 4.0, tree_style::SELECTED);
+                    painter.rect_filled(rect, 4.0, palette.tree_selected);
                 } else if response.hovered() {
-                    painter.rect_filled(rect, 4.0, tree_style::HOVER);
+                    painter.rect_filled(rect, 4.0, palette.tree_hover);
                 }
                 let left = rect.left() + 6.0 + row.depth as f32 * INDENT;
                 let center = rect.center().y;
@@ -303,7 +347,7 @@ impl Tree {
                     };
                     painter.add(Shape::convex_polygon(
                         points,
-                        fade(tree_style::EXPANDER),
+                        fade(palette.key),
                         Stroke::NONE,
                     ));
                 }
@@ -312,7 +356,7 @@ impl Tree {
                     RowKey::Node(node) => Some(&document.nodes[node].label_style),
                     RowKey::Group { .. } => None,
                 };
-                let mut job = tree_style::job(&label, style, font.clone());
+                let mut job = tree_style::job(&label, style, font.clone(), palette);
                 if !enabled {
                     for section in &mut job.sections {
                         section.format.color = fade(section.format.color);
@@ -356,6 +400,20 @@ impl Tree {
                 }
             }
         });
+        let viewport = output.inner_rect;
+        let rows_end = viewport.top() + output.content_size.y - output.state.clamped_offset().y;
+        if rows_end < viewport.bottom() && !self.rows.is_empty() {
+            let empty = Rect::from_min_max(pos2(viewport.left(), rows_end), viewport.max);
+            if ui
+                .interact(empty, id.with("empty"), Sense::click())
+                .clicked()
+            {
+                ui.ctx().memory_mut(|memory| memory.request_focus(id));
+                if let Some(node) = self.select_row(self.rows.len() - 1) {
+                    chosen = Some(TreeAction::Select(node));
+                }
+            }
+        }
         if let Some(index) = self.keep_visible.take() {
             self.scroll_to = Some(index);
             ui.ctx().request_repaint();
@@ -435,5 +493,60 @@ mod tests {
         let rows = tree.rows.len();
         tree.toggle(RowKey::Node(target));
         assert_eq!(tree.rows.len(), rows - 1);
+    }
+
+    #[test]
+    fn expand_all_opens_every_branch_and_block_and_collapse_all_keeps_the_first_level() {
+        let mut text = String::from("<r><a><b><c/></b></a><big>");
+        for id in 0..600 {
+            text.push_str(&format!("<e id=\"{id}\"/>"));
+        }
+        text.push_str("</big></r>");
+        let (mut tree, document) = tree(&text, Kind::Xml);
+        tree.expand_all();
+        let groups = 600usize.div_ceil(GROUP);
+        assert_eq!(tree.rows.len(), document.nodes.len() + groups);
+        tree.collapse_all();
+        let root = document.roots[0];
+        assert_eq!(tree.rows.len(), 1 + document.nodes[root].children.len());
+        assert!(tree.rows[1..].iter().all(|row| row.depth == 1));
+    }
+
+    #[test]
+    fn clicking_below_the_rows_selects_the_last_row() {
+        use eframe::egui::{Context, Event, PointerButton, RawInput};
+
+        let (mut tree, document) = tree("<r><a/><b/></r>", Kind::Xml);
+        let last = *document.nodes[document.roots[0]].children.last().unwrap();
+        let ctx = Context::default();
+        let id = Id::unique("tree");
+        let pos = pos2(100.0, 500.0);
+        let mut chosen = None;
+        for pressed in [None, Some(true), Some(false)] {
+            let mut events = vec![Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                if let Some(action) = tree.ui(ui, id, &crate::theme::DARK) {
+                    chosen = Some(action);
+                }
+            })
+            .textures_delta
+            .clear();
+        }
+        assert_eq!(tree.selected, Some(RowKey::Node(last)));
+        assert!(matches!(chosen, Some(TreeAction::Select(node)) if node == last));
+        assert!(ctx.memory(|memory| memory.has_focus(id)));
     }
 }

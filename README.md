@@ -12,7 +12,9 @@ Every tagged release (`v*`) is built by GitHub Actions and published on the
 repository's **Releases** page:
 
 - **Windows**: download `xmljson-viewer-windows-x86_64.zip`, extract it
-  and run `xmljson-viewer.exe`. Nothing else has to be installed.
+  and run `xmljson-viewer.exe`. Nothing else has to be installed: the
+  C runtime is linked statically (`.cargo/config.toml`), so the Visual C++
+  Redistributable (`VCRUNTIME140.dll`) is not needed.
   Files can be opened from the menu, by drag-and-drop, or with
   _Open with…_ in Explorer.
 - **Linux**: download `xmljson-viewer-linux-x86_64.tar.gz`, extract it
@@ -46,30 +48,122 @@ cargo build --release --locked
 
 Release builds on Windows do not open a console window.
 
+## Updates
+
+At startup, at most once a day, the viewer asks GitHub in the background
+for the latest release (`api.github.com`, nothing else is sent). If a newer
+version exists, a bar under the tabs offers **Download…** (opens the release
+page), **Skip this version** or **Later**. Network errors are silent.
+**Help › Check for updates** checks immediately and reports the result in
+the status bar; **Options › Check for updates at startup** turns the
+automatic check off. HTTPS uses the operating system's certificate store,
+and proxies are taken from the `HTTPS_PROXY`/`ALL_PROXY` environment
+variables.
+
+## Startup diagnostics
+
+Every process appends to the shared `startup.log` file in
+`%LOCALAPPDATA%\xmljson-viewer\logs` on Windows; each line carries the
+process ID, so entries from several windows can be told apart. When the log
+grows beyond 1 MiB it is renamed to `startup.old.log` on the next launch.
+If that directory is
+unavailable, the application uses `xmljson-viewer/logs` inside the system
+temporary directory (also the default on Linux and macOS).
+
+The log records the application version, OS, architecture, process ID and
+startup stages, including single-instance communication, graphics/window
+initialization, renderer warnings/errors and (on Windows) unhandled native
+exceptions. Startup errors and Rust panics automatically open the log
+in Notepad on Windows (the default file viewer on Linux and macOS) and
+display an error dialog with the error and log path. If opening the log
+fails, the dialog reports that too. Panic logs also include a backtrace.
+When reporting a launch failure, attach `startup.log` and the dialog text.
+Older `startup-*.log` files from previous versions can be deleted
+manually.
+
+### Graphics backend compatibility (Windows & older PCs)
+
+On Windows, the viewer defaults to DirectX 12 (`wgpu` with `LowPower` adapter
+selection and automatic fallback to Microsoft WARP software rendering) instead
+of probing Vulkan and WGL simultaneously, which avoids native driver crashes on
+some Intel/hybrid GPUs. If DirectX 12 initialization fails — or if the previous
+launch crashed natively during graphics setup — the viewer automatically falls
+back to OpenGL (`glow`) and then software (`WARP`) rendering for older PCs,
+VMs, and RDP sessions.
+
+A native driver crash ends the process before the viewer can react, so the
+launch on which it happens closes without a dialog; the next launch starts
+with a fallback renderer. The last backend that worked is stored in
+`graphics-renderer` next to `startup.log` and tried first on later launches,
+so an affected PC does not crash again on every other start. Delete that file
+to return to the default order.
+
+You can also force a specific backend via command-line flag or
+`XMLJSON_RENDERER` (`auto`, `wgpu`, `dx12`, `software`, `gl`). Forced
+backends are not remembered:
+
+```sh
+xmljson-viewer --gl        # Force OpenGL (glow)
+xmljson-viewer --dx12      # Force DirectX 12 (wgpu)
+xmljson-viewer --software  # Force software rendering (WARP)
+```
+
+File contents and command-line paths are not logged routinely, but error or
+panic messages can contain paths or other diagnostic details; review logs
+before sharing.
+
+If Windows blocks execution before the application starts, or a required
+DLL cannot be loaded, no application log or dialog may be produced. Check
+Windows Security protection history and Reliability Monitor (`perfmon /rel`)
+in that case. These diagnostics do not sign the executable or remove
+SmartScreen warnings. Benchmark mode does not create startup logs or dialogs.
+
 ## Features
 
 - Independent tabs, undo/redo, line numbers, syntax colors (JSON and XML),
-  cursor position, and a resizable tree panel.
+  cursor position, and a resizable tree panel whose width is remembered.
+- Several windows: **File › New window**, or right-click a saved tab and
+  choose **Move to new window**, to compare documents side by side
+  (for example with Win+← / Win+→).
 - Open multiple files through the menu, command-line arguments, or
   drag-and-drop.
+- Open a `.zip` the same way: the viewer counts its text documents and asks
+  whether to open all of them (up to 200) or only the ones you pick. Each
+  opens in its own tab. Entries are read in memory and never extracted to
+  disk; binary, encrypted and oversized entries (over 32 MB each, 128 MB in
+  total) are skipped and reported in the status bar.
 - Click a tree item to select its source text. `Ctrl+E` selects the element
   at the cursor and reveals its tree path. `Ctrl+L` also expands that node
   and scrolls it into view. Clicking the node's text toggles expansion,
-  as does its arrow. The tree also supports arrow keys and Enter.
+  as does its arrow. Clicking the empty space below the tree selects its
+  last row. The tree also supports arrow keys and Enter.
+- **Expand all** / **Collapse all** (status bar) open every branch of the
+  tree, or close everything except the roots and their direct children.
 - Source ranges handle repeated keys, repeated XML names, array indices,
   numeric object keys, Unicode, CRLF line endings and a UTF-8 byte order
   mark.
 - Tree labels distinguish keys, strings, numbers, literals, and XML
-  attributes with a dark high-contrast palette.
+  attributes with a high-contrast palette.
+- **Options › Theme**: Dark (default), Light, Dracula, Monokai, Nord and
+  Solarized Light. Colors are adjusted to keep WCAG contrast for code text,
+  and the choice is remembered. On Windows the title bar follows the theme.
 - Two-space formatting and explicit XML/JSON parsing.
 - Decode selected escaped content, including XML/JSON `auditData` wrappers,
-  HTML entities, and escaped JSON strings.
+  HTML entities, and escaped JSON strings. With **Options › Decode files on
+  open**, every opened file is decoded and structured automatically; the tab
+  is not marked as modified and `Ctrl+Z` restores the original text.
 - Right-click a JSON string and choose **Open as XML**, or right-click an XML
   text or CDATA node and choose **Open as JSON** for embedded objects and arrays.
   The decoded payload opens in a new tab without changing the source document.
-- Literal case-sensitive search, highlighted matches, a match count, and
-  next/previous navigation with wraparound.
+- Literal search, highlighted matches, a match count, and next/previous
+  navigation with wraparound. Search is case-sensitive by default; turn off
+  **Options › Case-sensitive search** to ignore case.
+- Replace (`Ctrl+H` or **Edit › Replace**): **Replace** selects the next
+  match and replaces it on the next press; **Replace all** changes every
+  match as a single undoable edit.
 - Save/Save as, dirty indicators, and confirmation before discarding edits.
+  When quitting with unsaved tabs, **Save all and quit** saves every modified
+  tab (asking for a name for untitled ones) and closes once all saves finish.
   Saving writes a temporary file next to the target and renames it over
   the original in the background. Edits made after a save starts remain
   marked as unsaved.
@@ -77,12 +171,14 @@ Release builds on Windows do not open a console window.
 | Shortcut                          | Action                                       |
 | --------------------------------- | -------------------------------------------- |
 | Ctrl+T / Ctrl+W                   | New tab / close tab                          |
+| Ctrl+Shift+N                      | New window                                   |
 | Ctrl+O                            | Open                                         |
 | Ctrl+S / Ctrl+Shift+S             | Save / Save as                               |
 | Ctrl+I                            | Format document                              |
 | Ctrl+E                            | Select element and reveal its tree path      |
 | Ctrl+L                            | Locate, select, and expand the cursor's node |
 | Ctrl+F / Escape                   | Show / close search                          |
+| Ctrl+H (Cmd+Option+F on macOS)    | Show replace                                 |
 | Enter in search, F3 / Shift+F3    | Next / previous match                        |
 | Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V | Select all / copy / cut / paste              |
 | Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | Undo / redo                                  |
@@ -113,8 +209,9 @@ block automatically. Only the first root is expanded on initial load.
 XML supports multiple-root fragments and undeclared prefixes; it does not
 validate schemas or resolve custom/external DTD entities. JSON uses
 `serde_json`'s depth limit (128); XML is limited to 512 levels. The safety
-limit is two million nodes. Parse errors appear in the status bar; a stale
-tree is disabled until it matches the current text.
+limit is two million nodes. Parse errors appear in the status bar and at
+the top of the tree panel; a stale tree is disabled until it matches the
+current text.
 
 XML formatting preserves comments, CDATA, declarations, and prefixes.
 Documents containing mixed text and elements are left unchanged rather
@@ -122,8 +219,16 @@ than introducing whitespace that changes their values. Decode handles
 common escaping layers without Python's `unicode_escape` transformation,
 which can corrupt Unicode.
 
-Each launch opens its own window; files are not forwarded to an already
-running instance.
+Files opened from the file explorer or the command line go to a new tab in
+the first window that was opened. Enable **Options › Open files in new
+windows** to give each of them its own window instead, or pass
+`--new-window` on the command line. Launching the viewer without files
+(for example middle-click or Shift+click on its taskbar icon) always opens
+a new window. If that first window is closed while
+others remain, the next file opens in a new window. Settings are stored in
+`settings.json` under `%LOCALAPPDATA%\xmljson-viewer` on Windows,
+`~/Library/Application Support/xmljson-viewer` on macOS, and
+`$XDG_CONFIG_HOME/xmljson-viewer` (or `~/.config/xmljson-viewer`) on Linux.
 
 ## Linux installation
 
